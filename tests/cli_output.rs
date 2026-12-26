@@ -1366,6 +1366,67 @@ fn raw_json_dry_runs_keep_types_structure_and_redaction() {
 }
 
 #[test]
+fn raw_repeated_form_fields_show_every_value_and_send_exact_body() {
+    let setup = Setup::new();
+    let holdings = [
+        "request",
+        "post",
+        "/portfolio/holdings/authorise",
+        "--form",
+        "isin=INE002A01018",
+        "--form",
+        "quantity=5",
+        "--form",
+        "isin=INE009A01021",
+        "--form",
+        "quantity=7",
+    ];
+    let mock = setup.server.mock(|when, then| {
+        when.method(POST)
+            .path("/portfolio/holdings/authorise")
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body("isin=INE002A01018&quantity=5&isin=INE009A01021&quantity=7");
+        then.status(200)
+            .json_body(json!({"status":"success","data":{}}));
+    });
+    let human = setup.run(Path::new(env!("CARGO_BIN_EXE_kite")), &holdings, false);
+    assert_eq!(human.status.code(), Some(0));
+    assert_eq!(
+        String::from_utf8(human.stdout).unwrap(),
+        "DRY RUN  nothing was sent to Kite\n\nPOST /portfolio/holdings/authorise\nisin      INE002A01018\nquantity  5\nisin      INE009A01021\nquantity  7\n"
+    );
+    assert_eq!(
+        human.stderr,
+        b"hint: add --confirm to send the raw write request\n"
+    );
+    mock.assert_calls(0);
+    let wire = setup.run(Path::new(env!("CARGO_BIN_EXE_kite")), &holdings, true);
+    assert_eq!(wire.status.code(), Some(0));
+    assert_eq!(wire.stderr, b"");
+    let value: Value = serde_json::from_slice(&wire.stdout).unwrap();
+    assert_eq!(
+        value["body"]["form"],
+        json!([
+            ["isin", "INE002A01018"],
+            ["quantity", "5"],
+            ["isin", "INE009A01021"],
+            ["quantity", "7"]
+        ])
+    );
+    mock.assert_calls(0);
+    let mut confirmed = holdings.to_vec();
+    confirmed.push("--confirm");
+    let sent = setup.run(Path::new(env!("CARGO_BIN_EXE_kite")), &confirmed, false);
+    assert_eq!(
+        sent.status.code(),
+        Some(0),
+        "{}",
+        setup.normalized(&sent.stderr)
+    );
+    mock.assert_calls(1);
+}
+
+#[test]
 fn raw_error_envelopes_fail_without_claiming_success() {
     let setup = Setup::new();
     setup.server.mock(|when, then| {

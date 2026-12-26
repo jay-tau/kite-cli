@@ -415,11 +415,16 @@ pub fn raw_body(args: &crate::cli::RawWriteArgs) -> Result<Body> {
 pub fn body_for_display(body: &Body) -> Value {
     match body {
         Body::Form(form) => {
-            let form: Map<String, Value> = form
+            let fields: Map<String, Value> = form
                 .iter()
                 .map(|(key, value)| (key.clone(), Value::String(value.clone())))
                 .collect();
-            json!({ "form": form })
+            if fields.len() == form.len() {
+                json!({ "form": fields })
+            } else {
+                // An object would drop repeated keys and the order that pairs them up.
+                json!({ "form": sanitize_query_for_display(form.clone()) })
+            }
         }
         Body::Json(value) => json!({ "json": value }),
         _ => Value::Null,
@@ -1129,6 +1134,32 @@ mod tests {
             assert!(!display.to_string().contains("JSON_SENTINEL"));
             assert!(matches!(request.body(), Body::Json(value) if *value == body));
         }
+    }
+
+    #[test]
+    fn dry_runs_list_a_form_with_a_repeated_field_in_the_order_sent() {
+        use kiteconnect::Request;
+        use serde_json::json;
+        let request = Request::post("/x").form([
+            ("tag", "b"),
+            ("once", "c"),
+            ("tag", "a"),
+            ("tag", "a"),
+            ("api_key", "FIRST_SECRET"),
+            ("api_key", "SECOND_SECRET"),
+        ]);
+        let display = super::dry_run_request(&request, "confirm");
+        assert_eq!(
+            display["body"]["form"],
+            json!([
+                ["tag", "b"],
+                ["once", "c"],
+                ["tag", "a"],
+                ["tag", "a"],
+                ["api_key", "<redacted>"],
+                ["api_key", "<redacted>"],
+            ])
+        );
     }
 
     #[test]
