@@ -198,7 +198,7 @@ mod tests {
 
         app.trading_chart.set_cursor(Some(50));
         app.on_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
-        assert_eq!(app.trading_chart.cursor(), None);
+        assert_eq!(app.trading_chart.selected_start(), None);
     }
 
     const ROWS: [&str; 5] = ["INFY", "TCS", "GOLDBEES", "NIFTY", "SBIN"];

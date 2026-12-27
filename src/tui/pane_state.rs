@@ -715,7 +715,9 @@ pub struct ChartPane {
     interval: ChartInterval,
     volume: bool,
     indicator: ChartIndicator,
-    cursor: Option<usize>,
+    /// When the selected candle starts, in epoch seconds. Its distance from the
+    /// newest candle would change each time a new one opens.
+    cursor: Option<i64>,
     hover: Option<ChartHover>,
     memo: RefCell<Option<IndicatorMemo>>,
 }
@@ -820,24 +822,39 @@ impl ChartPane {
         self.indicator = indicator;
     }
 
-    pub fn cursor(&self) -> Option<usize> {
+    pub fn cursor(&self, store: &CandleStore) -> Option<usize> {
+        let selected = self.cursor?;
+        let candles = store.candles(self.key()?)?;
+        let index = candles
+            .iter()
+            .rposition(|candle| candle.date.timestamp() == selected)?;
+        Some(candles.len() - 1 - index)
+    }
+
+    #[cfg(test)]
+    pub fn selected_start(&self) -> Option<i64> {
         self.cursor
     }
 
-    pub fn set_cursor(&mut self, cursor: Option<usize>) {
+    pub fn set_cursor(&mut self, cursor: Option<i64>) {
         self.cursor = cursor;
     }
 
-    pub fn move_cursor(&mut self, older: bool, len: usize) {
-        if len == 0 {
-            return;
+    pub fn stepped_cursor(&self, older: bool, store: &CandleStore) -> Option<i64> {
+        let candles = self
+            .key()
+            .and_then(|key| store.candles(key))
+            .unwrap_or_default();
+        if candles.is_empty() {
+            return self.cursor;
         }
-        self.cursor = match (self.cursor, older) {
-            (None, true) => Some(1.min(len - 1)),
-            (None | Some(0), false) => None,
-            (Some(offset), true) => Some((offset + 1).min(len - 1)),
-            (Some(offset), false) => Some(offset - 1),
+        let offset = match (self.cursor(store), older) {
+            (None, true) => 1.min(candles.len() - 1),
+            (None | Some(0), false) => return None,
+            (Some(offset), true) => (offset + 1).min(candles.len() - 1),
+            (Some(offset), false) => offset - 1,
         };
+        Some(candles[candles.len() - 1 - offset].date.timestamp())
     }
 
     pub fn hover(&self) -> Option<&ChartHover> {
@@ -862,17 +879,17 @@ impl ChartPane {
         self.hover = Some(hover);
     }
 
-    pub fn hovered_offset(&self, store: &CandleStore) -> Option<usize> {
+    pub fn hovered_time(&self, store: &CandleStore) -> Option<i64> {
         let hover = self.hover_for(self.token()?)?;
-        self.candle_offset(&hover.ts, store)
+        self.candle_time(&hover.ts, store)
     }
 
-    pub fn candle_offset(&self, ts: &str, store: &CandleStore) -> Option<usize> {
-        let candles = store.candles(self.key()?)?;
-        let index = candles
+    pub fn candle_time(&self, ts: &str, store: &CandleStore) -> Option<i64> {
+        store
+            .candles(self.key()?)?
             .iter()
-            .rposition(|candle| crate::tui::data::candle_timestamp(candle) == ts)?;
-        Some(candles.len() - 1 - index)
+            .rfind(|candle| crate::tui::data::candle_timestamp(candle) == ts)
+            .map(|candle| candle.date.timestamp())
     }
 
     pub fn indicator_series(&self, token: u32, store: &CandleStore) -> Ref<'_, indicators::Series> {

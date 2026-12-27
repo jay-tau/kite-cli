@@ -389,7 +389,7 @@ To chart an instrument that is not in a watchlist, press `/` on the Trading **Ch
 
 - **Hover readout:** Move the mouse pointer over the candle area to inspect any historical bar: its timestamp, OHLC, volume, and bar offset (`N bars back`). The hovered bar's close price is tagged on the price axis with `C ` to distinguish it from the live LTP tag.
 - **Scroll lock while hovering:** While the mouse pointer rests over the candles, live chart auto-scrolling pauses so the bar under your cursor does not shift. Moving the pointer off the chart restores the keyboard cursor state.
-- **Click to pin:** Click a candle to pin the keyboard inspection cursor to that bar. You can then step from that bar with `h` and `l`; stepping past the newest bar returns the chart to `LIVE` mode.
+- **Click to pin:** Click a candle to pin the keyboard inspection cursor to that bar. The selection stays on that candle when new ones arrive. You can then step from that bar with `h` and `l`; stepping past the newest bar returns the chart to `LIVE` mode.
 - **Wheel isolation:** Mouse wheel events over the chart are ignored so scrolling never accidentally changes the selected instrument in an adjacent pane.
 - **Narrow charts:** When horizontal space is tight, the header readout drops volume first, then `L`, `H`, and `O`, and finally the timestamp—prices are always shown in full or omitted cleanly.
 

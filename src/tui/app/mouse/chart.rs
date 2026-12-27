@@ -43,7 +43,7 @@ impl App {
                     previous.token == hover.token
                         && previous.interval == hover.interval
                         && chart
-                            .candle_offset(&previous.window_ts, &self.candles)
+                            .candle_time(&previous.window_ts, &self.candles)
                             .is_some()
                 })
                 .map(|previous| (previous.window_ts.clone(), previous.visible_n))
@@ -58,6 +58,7 @@ impl App {
 mod chart_pointer_tests {
     use super::super::super::test_support::{char_key, holding, test_app};
     use super::super::super::{App, AppEvent, ChartInterval, Modal, SeriesKey, ui};
+    use crate::tui::candles::Roll;
     use crate::tui::data::Candle;
     use crate::tui::workspace::PaneId;
     use crossterm::event::{
@@ -193,7 +194,7 @@ mod chart_pointer_tests {
 
         app.on_mouse(clicked(column, row));
         assert_eq!(
-            app.chart_pane.cursor(),
+            app.chart_pane.selected_start(),
             None,
             "and a click on it commits nothing here"
         );
@@ -217,7 +218,7 @@ mod chart_pointer_tests {
         assert_eq!(hover.ts, hit.visible_ts[3]);
         assert_eq!(hover.window_ts, hit.visible_ts[0]);
         assert_eq!(
-            app.chart_pane.cursor(),
+            app.chart_pane.selected_start(),
             None,
             "hover must not write the scan"
         );
@@ -246,7 +247,9 @@ mod chart_pointer_tests {
     #[test]
     fn leaving_the_candle_area_restores_the_keyboard_state() {
         let mut app = app_with_chart();
-        app.chart_pane.set_cursor(Some(4));
+        let key = SeriesKey::new(INFY, ChartInterval::M5);
+        let fifth_newest = app.candles.candles(key).unwrap()[35].date.timestamp();
+        app.chart_pane.set_cursor(Some(fifth_newest));
         draw(&app);
         let hit = chart_hit(&app);
         let (column, row) = slot_point(&hit, 1);
@@ -256,7 +259,7 @@ mod chart_pointer_tests {
         app.on_mouse(moved(hit.outer.x + hit.outer.width - 1, row));
         assert_eq!(app.chart_pane.hover(), None);
         assert_eq!(
-            app.chart_pane.cursor(),
+            app.chart_pane.cursor(&app.candles),
             Some(4),
             "the scan survives untouched"
         );
@@ -309,13 +312,41 @@ mod chart_pointer_tests {
             .iter()
             .position(|candle| crate::tui::data::candle_timestamp(candle) == clicked_ts)
             .unwrap();
-        assert_eq!(app.chart_pane.cursor(), Some(cached.len() - 1 - index));
+        assert_eq!(
+            app.chart_pane.cursor(&app.candles),
+            Some(cached.len() - 1 - index)
+        );
 
         draw(&app);
         let after = chart_hit(&app);
         draw(&app);
         assert_eq!(chart_hit(&app).start, after.start);
-        assert_eq!(app.chart_pane.cursor(), Some(cached.len() - 1 - index));
+        assert_eq!(
+            app.chart_pane.cursor(&app.candles),
+            Some(cached.len() - 1 - index)
+        );
+    }
+
+    #[test]
+    fn a_new_candle_does_not_move_a_clicked_selection() {
+        let mut app = app_with_chart();
+        draw(&app);
+        let hit = chart_hit(&app);
+        let (column, row) = slot_point(&hit, 5);
+        app.on_mouse(clicked(column, row));
+        let key = SeriesKey::new(INFY, ChartInterval::M5);
+        let selected = |app: &App| {
+            let candles = app.candles.candles(key).unwrap();
+            let offset = app.chart_pane.cursor(&app.candles).unwrap();
+            crate::tui::data::candle_timestamp(&candles[candles.len() - 1 - offset])
+        };
+        assert_eq!(selected(&app), hit.visible_ts[5]);
+
+        app.candles.fold_tick(INFY, 151.0, None, |_, last| {
+            Roll::Open(u64::try_from(last + 300).unwrap())
+        });
+        assert_eq!(app.candles.candles(key).map(<[_]>::len), Some(41));
+        assert_eq!(selected(&app), hit.visible_ts[5]);
     }
 
     #[tokio::test]
@@ -350,7 +381,7 @@ mod chart_pointer_tests {
         app.on_mouse(clicked(column, row));
         assert_eq!(app.focused_pane(), PaneId::TradingChart);
         assert!(
-            app.trading_chart.cursor().is_some(),
+            app.trading_chart.cursor(&app.candles).is_some(),
             "the candle is committed"
         );
         terminal.draw(|frame| ui::draw(frame, &app)).unwrap();
@@ -381,7 +412,7 @@ mod chart_pointer_tests {
             "a keypress ends the inspection"
         );
         assert_eq!(
-            app.chart_pane.cursor(),
+            app.chart_pane.cursor(&app.candles),
             Some(3),
             "h steps one older than the pointed bar"
         );
@@ -389,10 +420,10 @@ mod chart_pointer_tests {
         for _ in 0..3 {
             app.on_key(char_key('l'));
         }
-        assert_eq!(app.chart_pane.cursor(), Some(0));
+        assert_eq!(app.chart_pane.cursor(&app.candles), Some(0));
         app.on_key(char_key('l'));
         assert_eq!(
-            app.chart_pane.cursor(),
+            app.chart_pane.selected_start(),
             None,
             "stepping past the newest is LIVE"
         );
@@ -441,10 +472,10 @@ mod chart_pointer_tests {
             None,
             "a stale token must not inspect"
         );
-        assert_eq!(app.chart_pane.cursor(), None);
+        assert_eq!(app.chart_pane.selected_start(), None);
         app.on_mouse(clicked(column, row));
         assert_eq!(
-            app.chart_pane.cursor(),
+            app.chart_pane.selected_start(),
             None,
             "nor must a stale token commit"
         );
@@ -474,7 +505,7 @@ mod chart_pointer_tests {
         app.on_mouse(moved(column, row));
         assert_eq!(app.chart_pane.hover(), None);
         app.on_mouse(clicked(column, row));
-        assert_eq!(app.chart_pane.cursor(), None);
+        assert_eq!(app.chart_pane.selected_start(), None);
 
         draw(&app);
         assert!(app.hit.borrow().charts.is_empty());

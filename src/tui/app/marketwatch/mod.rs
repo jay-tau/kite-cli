@@ -382,7 +382,7 @@ mod marketwatch_tests {
         app.add_watch_item(PaneId::TradingWatch, &scrip_inst(45));
         assert_eq!(app.watch_pane.display_row(&app.watch), 45);
         assert_eq!(
-            app.trading_chart.cursor(),
+            app.trading_chart.selected_start(),
             None,
             "a new row resets the chart"
         );
@@ -392,7 +392,7 @@ mod marketwatch_tests {
         app.add_watch_item(PaneId::TradingWatch, &scrip_inst(45));
         assert_eq!(app.watch_pane.display_row(&app.watch), 45);
         assert_eq!(
-            app.trading_chart.cursor(),
+            app.trading_chart.selected_start(),
             Some(5),
             "re-adding the selected row keeps the chart"
         );

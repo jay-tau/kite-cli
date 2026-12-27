@@ -83,31 +83,23 @@ impl App {
         let Some(chart) = self.acting_chart(pane) else {
             return;
         };
-        let len = self.chart_series_len(chart);
+        let cursor = self
+            .chart_of(chart)
+            .and_then(|chart| chart.stepped_cursor(older, &self.candles));
         if let Some(chart) = self.chart_instance_mut(chart) {
-            chart.move_cursor(older, len);
+            chart.set_cursor(cursor);
         }
     }
 
-    fn chart_series_len(&self, pane: PaneId) -> usize {
-        let Some(chart) = self.chart_of(pane) else {
-            return 0;
-        };
-        chart
-            .token()
-            .and_then(|token| self.candles.candles(chart.key_for(token)))
-            .map_or(0, <[_]>::len)
-    }
-
     pub(in crate::tui::app) fn seed_chart_cursor_from_hover(&mut self, pane: PaneId) {
-        let Some(offset) = self
+        let Some(time) = self
             .chart_of(pane)
-            .and_then(|chart| chart.hovered_offset(&self.candles))
+            .and_then(|chart| chart.hovered_time(&self.candles))
         else {
             return;
         };
         if let Some(chart) = self.chart_instance_mut(pane) {
-            chart.set_cursor(Some(offset));
+            chart.set_cursor(Some(time));
         }
     }
 
@@ -342,11 +334,11 @@ mod tests {
         );
 
         app.move_chart_cursor(PaneId::TradingChart, true);
-        assert_eq!(app.trading_chart.cursor(), Some(1));
+        assert_eq!(app.trading_chart.cursor(&app.candles), Some(1));
         app.move_chart_cursor(PaneId::TradingChart, false);
-        assert_eq!(app.trading_chart.cursor(), Some(0));
+        assert_eq!(app.trading_chart.cursor(&app.candles), Some(0));
         app.move_chart_cursor(PaneId::TradingChart, false);
-        assert_eq!(app.trading_chart.cursor(), None);
+        assert_eq!(app.trading_chart.selected_start(), None);
     }
 
     #[tokio::test]
@@ -489,13 +481,13 @@ mod tests {
 #[cfg(test)]
 mod chart_instance_tests {
     use super::super::super::test_support::{
-        holding, ltp_tick, master_inst, sample_order, test_app,
+        char_key, holding, ltp_tick, master_inst, sample_order, test_app,
     };
     use super::super::super::{
         App, ChartBinding, ChartId, ChartPane, ChartTarget, DataEvent, PaneId, SeriesKey,
         StreamMode, TickerEvent,
     };
-    use crate::tui::candles::CandleStore;
+    use crate::tui::candles::{CandleStore, MAX_CANDLES, Roll};
     use crate::tui::data::{Candle, ChartInterval};
     use crate::tui::indicators::ChartIndicator;
     use crate::tui::instruments::InstrumentStore;
@@ -545,6 +537,107 @@ mod chart_instance_tests {
         }
     }
 
+    /// The Trading chart of INFY on three 5-minute candles, 09:45 to 09:55.
+    fn app_with_three_bars() -> (App, SeriesKey) {
+        let mut app = test_app();
+        app.watch.test_push(watch_row(INFY, "INFY"));
+        app.instruments = Some(Arc::new(InstrumentStore::new(vec![master_inst(
+            "NSE", "NSE", "INFY", INFY,
+        )])));
+        app.set_pane(PaneId::TradingChart);
+        let key = app.trading_chart.key().unwrap();
+        app.candles
+            .insert(key, bars_at(&["09:45", "09:50", "09:55"]));
+        (app, key)
+    }
+
+    fn bars_at(times: &[&str]) -> Vec<Candle> {
+        times
+            .iter()
+            .map(|time| bar(&format!("2026-07-07 {time}:00"), 100.0))
+            .collect()
+    }
+
+    /// The start of the selected candle, and how far it is behind the newest.
+    fn selected(app: &App) -> Option<(String, usize)> {
+        let candles = app.candles.candles(app.trading_chart.key()?)?;
+        let offset = app.trading_chart.cursor(&app.candles)?;
+        let candle = &candles[candles.len() - 1 - offset];
+        Some((candle.date.format("%H:%M").to_string(), offset))
+    }
+
+    #[test]
+    fn a_new_candle_does_not_move_the_selection() {
+        let (mut app, _) = app_with_three_bars();
+        let tick = |app: &mut App, epoch| {
+            let mut tick = ltp_tick(INFY, 105.0);
+            tick.last_trade_time = Some(epoch);
+            app.on_ws(TickerEvent::Ticks(vec![tick]));
+        };
+
+        app.on_key(char_key('h'));
+        assert_eq!(selected(&app), Some(("09:50".into(), 1)));
+        tick(&mut app, 1_783_398_570); // 09:59:30 IST
+        assert_eq!(selected(&app), Some(("09:50".into(), 1)));
+        tick(&mut app, 1_783_398_600); // 10:00 IST
+        assert_eq!(selected(&app), Some(("09:50".into(), 2)));
+
+        app.on_key(char_key('l'));
+        app.on_key(char_key('l'));
+        assert_eq!(selected(&app), Some(("10:00".into(), 0)));
+        tick(&mut app, 1_783_398_900); // 10:05 IST
+        assert_eq!(
+            selected(&app),
+            Some(("10:00".into(), 1)),
+            "the newest candle stays selected once it isn't the newest"
+        );
+    }
+
+    #[test]
+    fn a_reload_keeps_the_selection_if_its_candle_is_still_there() {
+        let (mut app, key) = app_with_three_bars();
+        let reload = |app: &mut App, times: &[&str]| {
+            app.refetch_charts();
+            assert_eq!(selected(app), None);
+            app.on_key(char_key('h')); // moves nothing while the chart is empty
+            app.on_data(DataEvent::Candles {
+                token: key.token,
+                interval: key.interval,
+                result: Ok(bars_at(times)),
+            });
+        };
+
+        app.on_key(char_key('h'));
+        assert_eq!(selected(&app), Some(("09:50".into(), 1)));
+        reload(&mut app, &["09:45", "09:50", "09:55", "10:00", "10:05"]);
+        assert_eq!(selected(&app), Some(("09:50".into(), 3)));
+
+        reload(&mut app, &["10:00", "10:05"]);
+        assert_eq!(selected(&app), None, "back to LIVE");
+        app.on_key(char_key('h'));
+        assert_eq!(selected(&app), Some(("10:00".into(), 1)));
+    }
+
+    #[test]
+    fn a_selected_candle_past_the_limit_returns_the_chart_to_live() {
+        let mut store = CandleStore::default();
+        let key = SeriesKey::new(INFY, ChartInterval::M1);
+        let mut candles = vec![bar("2026-07-07 09:15:00", 100.0); MAX_CANDLES];
+        for (minute, candle) in (0..).zip(&mut candles) {
+            candle.date += std::time::Duration::from_secs(minute * 60);
+        }
+        let oldest = candles[0].date.timestamp();
+        store.insert(key, candles);
+        let mut chart = chart(1, INFY, "INFY", key.interval);
+        chart.set_cursor(Some(oldest));
+        assert_eq!(chart.cursor(&store), Some(MAX_CANDLES - 1));
+
+        store.fold_tick(INFY, 101.0, None, |_, last| {
+            Roll::Open(u64::try_from(last + 60).unwrap())
+        });
+        assert_eq!(chart.cursor(&store), None);
+    }
+
     #[test]
     fn two_charts_share_the_candles_for_a_key_and_own_their_controls() {
         let mut store = CandleStore::default();
@@ -568,11 +661,11 @@ mod chart_instance_tests {
         assert_eq!(*slow.indicator_series(INFY, &store), slow_series);
 
         for _ in 0..30 {
-            fast.move_cursor(true, store.candles(five).unwrap().len());
-            slow.move_cursor(true, store.candles(day).unwrap().len());
+            fast.set_cursor(fast.stepped_cursor(true, &store));
+            slow.set_cursor(slow.stepped_cursor(true, &store));
         }
-        assert_eq!(fast.cursor(), Some(19), "clamped to twenty bars");
-        assert_eq!(slow.cursor(), Some(4), "clamped to five");
+        assert_eq!(fast.cursor(&store), Some(19), "clamped to twenty bars");
+        assert_eq!(slow.cursor(&store), Some(4), "clamped to five");
 
         fast.toggle_volume();
         assert!(!fast.volume());
@@ -609,11 +702,11 @@ mod chart_instance_tests {
         );
 
         assert_eq!(
-            pointed.hovered_offset(&store),
-            Some(14),
-            "09:20 is the sixth of twenty bars, so fourteen back from the newest"
+            pointed.hovered_time(&store),
+            Some(store.candles(five).unwrap()[5].date.timestamp()),
+            "09:20 is the sixth of twenty bars"
         );
-        assert_eq!(sibling.hovered_offset(&store), None);
+        assert_eq!(sibling.hovered_time(&store), None);
     }
 
     #[test]
@@ -860,7 +953,7 @@ mod chart_instance_tests {
             ChartBinding::SelectionOf(PaneId::OrdersBook)
         );
         assert_eq!(
-            app.chart_pane.cursor(),
+            app.chart_pane.selected_start(),
             None,
             "a scan of the holding's bars means nothing on the order's"
         );
