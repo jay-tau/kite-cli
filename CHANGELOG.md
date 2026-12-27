@@ -12,6 +12,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- Stopping a command with `Ctrl-C` while it downloads the instrument list no longer fills the cache folder. Each time left a partial file of up to about 100 MB, which `kite market cache clear` did not remove. Now `clear` removes them all, and each new download removes those older than an hour.
 - The TUI shows the prices and P&L that Kite returns for positions, holdings and auctions while the ticker reconnects. It kept the last tick from before the drop, so a loss could show as a profit, even after `r`.
 - The day return in the TUI's Overview, Holdings and MF totals is right when Kite sends no previous close for a holding. The holding's day P&L was counted without its previous value, so the percentage came out too high.
 - The dry run of `kite request post` and `kite request put` shows every value of a repeated `--form` field, in the order they are sent. It showed only the last one, while `--confirm` sent them all. With `--json`, `body.form` is then a list of `[key, value]` pairs, like `query`; other dry runs keep their object.

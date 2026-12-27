@@ -8,11 +8,14 @@ use std::fs::File;
 use std::io::{BufRead, BufReader, Cursor};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 const INSTRUMENTS_JSON_PATH: &str = "/instruments.json";
 const MASTER_FILE: &str = "instruments.json";
 const PUBLISH_HOUR_IST: u64 = 7;
+/// A download ends after [`DOWNLOAD_TIMEOUT`], so no running `kite` still uses a
+/// temp file this old.
+const LEFTOVER_AGE: Duration = Duration::from_hours(1);
 static DOWNLOAD_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, Serialize)]
@@ -125,6 +128,7 @@ async fn open_download_temp(path: &Path) -> Result<(DownloadTemp, tokio::fs::Fil
             .await
             .map_err(|err| format!("failed to create {}: {err}", parent.display()))?;
     }
+    remove_leftovers(path, Some(LEFTOVER_AGE)).await;
     for _ in 0..32 {
         let sequence = DOWNLOAD_SEQUENCE.fetch_add(1, Ordering::Relaxed);
         let temp_path =
@@ -140,6 +144,47 @@ async fn open_download_temp(path: &Path) -> Result<(DownloadTemp, tokio::fs::Fil
         "failed to write {}: 32 temp file names were taken",
         path.display()
     ))
+}
+
+/// Removes temp files that an interrupted `kite` left beside the cache at `path`.
+/// Ctrl-C ends a command without dropping its [`DownloadTemp`].
+async fn remove_leftovers(path: &Path, min_age: Option<Duration>) {
+    let Some(folder) = path.parent().map(Path::to_path_buf) else {
+        return;
+    };
+    let _ = blocking(move || {
+        let Ok(entries) = std::fs::read_dir(folder) else {
+            return Ok(());
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            // The process ID and a counter are between the two.
+            let is_temp = |start, end| {
+                name.strip_prefix(start)
+                    .and_then(|rest| rest.strip_suffix(end))
+                    .and_then(|ids: &str| ids.split_once('.'))
+                    .is_some_and(|(pid, count)| {
+                        pid.parse::<u32>().is_ok() && count.parse::<u64>().is_ok()
+                    })
+            };
+            let is_old = |file: &std::fs::Metadata| {
+                min_age.is_none_or(|min| {
+                    let age = file.modified().ok().and_then(|at| at.elapsed().ok());
+                    age.is_some_and(|age| age > min)
+                })
+            };
+            if (is_temp("instruments.json.", ".download") || is_temp("instruments.bin.", ".tmp"))
+                && entry
+                    .metadata()
+                    .is_ok_and(|file| file.is_file() && is_old(&file))
+            {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+        Ok(())
+    })
+    .await;
 }
 
 fn open_master(path: &Path) -> Result<File, String> {
@@ -316,6 +361,11 @@ pub async fn clear_cache() -> Result<Option<PathBuf>, String> {
     let Some(path) = cache_path() else {
         return Ok(None);
     };
+    clear_cache_at(path).await
+}
+
+async fn clear_cache_at(path: PathBuf) -> Result<Option<PathBuf>, String> {
+    remove_leftovers(&path, None).await;
     let _ = tokio::fs::remove_file(table_path(&path)).await;
     match tokio::fs::remove_file(&path).await {
         Ok(()) => Ok(Some(path)),
@@ -639,6 +689,17 @@ mod tests {
             .join("instruments.json")
     }
 
+    /// Writes `name` beside the cache at `path`, last changed `minutes` ago.
+    fn file_beside(path: &std::path::Path, name: &str, minutes: u64) -> std::path::PathBuf {
+        let path = path.with_file_name(name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::File::create(&path)
+            .unwrap()
+            .set_modified(SystemTime::now() - Duration::from_secs(minutes * 60))
+            .unwrap();
+        path
+    }
+
     fn read_only_token(store: &super::InstrumentStore) -> u32 {
         assert_eq!(store.len(), 1);
         store.by_exact_symbol("INFY")[0].instrument_token
@@ -797,6 +858,57 @@ mod tests {
             std::fs::read_dir(path.parent().unwrap()).unwrap().count(),
             1
         );
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_download_removes_the_files_that_interrupted_ones_left() {
+        let server = httpmock::MockServer::start_async().await;
+        server
+            .mock_async(|_, then| {
+                then.status(503);
+            })
+            .await;
+        let path = test_cache_path();
+        let left = ["instruments.json.1.0.download", "instruments.bin.1.0.tmp"]
+            .map(|name| file_beside(&path, name, 61));
+        let kept = [
+            // Another `kite` can still be writing this one.
+            ("instruments.json.2.0.download", 30),
+            ("instruments.json", 61),
+            ("instruments.bin", 61),
+            ("instruments.json.backup.download", 61),
+            ("instruments.bin.1.tmp", 61),
+        ]
+        .map(|(name, minutes)| file_beside(&path, name, minutes));
+
+        let client = super::download_client("5b697354-64d2-49c4-a080-6b25475555e3").unwrap();
+        super::refresh_from(&server.url("/"), Some(&path), &client)
+            .await
+            .expect_err("the server is down");
+
+        for file in left {
+            assert!(!file.exists(), "{} is left", file.display());
+        }
+        for file in kept {
+            assert!(file.exists(), "{} is gone", file.display());
+        }
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[tokio::test]
+    async fn clearing_the_cache_removes_every_file_of_an_interrupted_download() {
+        let path = test_cache_path();
+        let left = ["instruments.json.1.0.download", "instruments.bin.1.0.tmp"]
+            .map(|name| file_beside(&path, name, 0));
+        let other = file_beside(&path, "other.json", 0);
+
+        assert_eq!(super::clear_cache_at(path.clone()).await, Ok(None));
+
+        for file in left {
+            assert!(!file.exists(), "{} is left", file.display());
+        }
+        assert!(other.exists());
         std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 
